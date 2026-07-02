@@ -8,6 +8,44 @@ The app runs on a Raspberry Pi Pico and can communicate with the CH32V003 via WC
 
 **This tool is very, very alpha - beware of bugs**
 
+---
+
+## 🔱 This is a fork — what's different from upstream
+
+This fork (`beniacm/PicoRVD`, based on `Community-PIO-CH32V/PicoRVD`) adds
+**RP2350 / Raspberry Pi Pico 2 support** and several fixes, developed and verified
+on a **Waveshare RP2350-GEEK** driving a bare CH32V003 over plain Dupont wires.
+Full rationale for each item is in **[`LOCAL_PATCHES.md`](LOCAL_PATCHES.md)**.
+
+**Bug fixes (apply to plain RP2040 too):**
+- **`compare-sections` / flash verify no longer falsely reports `MIS-MATCHED`.**
+  gdb's `qCRC` packet was being swallowed by the `qC` thread-id handler.
+- **No more hang when no chip is attached.** The `while(!ALLHALTED){}` debug-module
+  spin-waits are now bounded with a 200 ms timeout.
+
+**RP2350 support:**
+- SWIO PIO clock divider is derived from `clk_sys` instead of hardcoded `/12`
+  (the RP2350 runs at 150 MHz, not the RP2040's 125 MHz — the old value broke the
+  single-wire timing).
+- `PIN_SWIO` is now a CMake option: `-DPIN_SWIO=n` (default GP28).
+
+**New capabilities:**
+- **Resistor-free SWIO** — the `singlewire.pio` waveform actively pre-charges the
+  line and uses a stretched, late-sampled read, so the external ~1 kΩ pull-up is
+  **no longer required** over jumper wires.
+- **Button-free reflash** — a 1200-baud USB-CDC "touch" reboots the board into
+  BOOTSEL (no BOOT button).
+- **UART sniffer/bridge** on UART1 (GP4/GP5): `monitor uart` and `monitor uarttx`.
+- **Status LCD** for the RP2350-GEEK's 240×135 ST7789 (SPI1): live target-present,
+  HALT/RUN, PC, SWIO traffic counters, flash-progress bar, last op, and the
+  target's UART output.
+
+Build for the RP2350-GEEK: `cmake -B bin -DPICO_BOARD=waveshare_rp2350_geek -DPIN_SWIO=28 && make -j -C bin`.
+The LCD/UART additions are GEEK-specific; the two bug fixes and the RP2350 clock
+fix are generally useful. Everything below is the original upstream README.
+
+---
+
 ## Repo Structure
 
 **src** is the main codebase. It compiles using the Pico SDK + CMake.
