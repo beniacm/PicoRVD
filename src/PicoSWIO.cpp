@@ -1,8 +1,10 @@
 #include "PicoSWIO.h"
 #include "bin/singlewire.pio.h"
 #include "debug_defines.h"
+#include "hardware/clocks.h"   // clock_get_hz(clk_sys) — for RP2040/RP2350 timing
 
 #include "utils.h"
+#include "Display.h"           // g_status traffic counters
 
 //#define DUMP_COMMANDS
 
@@ -24,9 +26,16 @@ void PicoSWIO::reset(int pin) {
   this->pin = pin;
 
   // Configure GPIO
+  // 2 mA drive strength is REQUIRED for the push-pull singlewire.pio: during
+  // read bits we drive a weak high while the target may drive a strong low;
+  // 2 mA keeps that contention harmless and lets the target's low win.
   gpio_set_drive_strength(pin, GPIO_DRIVE_STRENGTH_2MA);
   gpio_set_slew_rate     (pin, GPIO_SLEW_RATE_SLOW);
   gpio_set_function      (pin, GPIO_FUNC_PIO0);
+  // Keep the internal pull-up as belt-and-braces for the brief moments the pin
+  // is released (reset pulse turnaround below). The PIO itself now drives the
+  // line push-pull, so no external pull-up resistor is needed.
+  gpio_pull_up           (pin);
 
   // Reset PIO module
   pio0->ctrl = 0b000100010001;
@@ -39,6 +48,8 @@ void PicoSWIO::reset(int pin) {
   // Configure PIO module
   pio_sm_config c = pio_get_default_sm_config();
   sm_config_set_wrap        (&c, pio_offset + singlewire_wrap_target, pio_offset + singlewire_wrap);
+  // Side-set controls the pin DIRECTION (open-drain framework, as upstream).
+  // The pre-charge pulses in singlewire.pio drive the value latch via `set pins`.
   sm_config_set_sideset     (&c, 1, /*optional*/ false, /*pindirs*/ true);
   sm_config_set_out_pins    (&c, pin, 1);
   sm_config_set_in_pins     (&c, pin);
@@ -47,11 +58,18 @@ void PicoSWIO::reset(int pin) {
   sm_config_set_out_shift   (&c, /*shift_right*/ false, /*autopull*/ false, /*pull_threshold*/ 32);
   sm_config_set_in_shift    (&c, /*shift_right*/ false, /*autopush*/ true,  /*push_threshold*/ 32);
 
-  // 125 mhz / 12 = 96 nanoseconds per tick, close enough to 100 ns.
-  sm_config_set_clkdiv      (&c, 12);
+  // Original assumed a 125 MHz system clock (RP2040): 125MHz / 12 = 96 ns/tick.
+  // The RP2350 defaults to 150 MHz, which would shorten every SWIO tick to 80 ns
+  // and break the single-wire timing (stop bit would drop below the ~2250 ns the
+  // .pio file requires). Derive the divider from the ACTUAL system clock so the
+  // Tick target: 125e6/12 = 96 ns. NOTE: the pre-charge read in singlewire.pio
+  // samples at tick 5 (~480 ns), which must land inside the target's ~750 ns
+  // zero-drive window — so this divider must stay at the standard /12 rate.
+  float swio_clkdiv = (float)clock_get_hz(clk_sys) / (125000000.0f / 12.0f);
+  sm_config_set_clkdiv      (&c, swio_clkdiv);
 
   pio_sm_init       (pio0, pio_sm, pio_offset, &c);
-  pio_sm_set_pins   (pio0, pio_sm, 0);
+  pio_sm_set_pins   (pio0, pio_sm, 0); // value latch low (open-drain); pre-charge toggles it via `set pins`
   pio_sm_set_enabled(pio0, pio_sm, true);
 
   // Grab pin and send an 8 usec low pulse to reset debug module
@@ -76,6 +94,7 @@ void PicoSWIO::reset(int pin) {
 
 uint32_t PicoSWIO::get(uint32_t addr) {
   cmd_count++;
+  g_status.swio_reads++;   // LCD traffic counter
   pio_sm_put_blocking(pio0, 0, ((~addr) << 1) | 1);
   auto data = pio_sm_get_blocking(pio0, 0);
 #ifdef DUMP_COMMANDS
@@ -88,6 +107,7 @@ uint32_t PicoSWIO::get(uint32_t addr) {
 
 void PicoSWIO::put(uint32_t addr, uint32_t data) {
   cmd_count++;
+  g_status.swio_writes++;  // LCD traffic counter
 #ifdef DUMP_COMMANDS
   printf("set_dbg %15s 0x%08x\n", addr_to_regname(addr), data);
 #endif

@@ -314,7 +314,8 @@ void WCHFlash::write_flash(uint32_t dst_addr, void* blob, int size) {
         // of each page, but I am wary...
         // Waiting here takes 54443 us to write 564 bytes
         //uint32_t time_a = time_us_32();
-        while (rvd->get_abstractcs().BUSY) {}
+        { uint32_t _t0 = time_us_32();
+          while (rvd->get_abstractcs().BUSY) { if (time_us_32() - _t0 > 200000) break; } }
         //uint32_t time_b = time_us_32();
         //busy_time += time_b - time_a;
       }

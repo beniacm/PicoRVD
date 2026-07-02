@@ -1,6 +1,7 @@
 #include <stdio.h>
 
 #include "pico/stdlib.h"
+#include "pico/bootrom.h"   // reset_usb_boot() for remote reflash
 #include "tusb.h"
 
 #include "PicoSWIO.h"
@@ -9,10 +10,24 @@
 #include "SoftBreak.h"
 #include "Console.h"
 #include "GDBServer.h"
+#include "UartMon.h"
+#include "Display.h"
 #include "debug_defines.h"
 #include "utils.h"
 
-const int PIN_SWIO = 28;
+static Display g_display;
+
+// Override at build time with -DPIN_SWIO=n (e.g. cmake -DPIN_SWIO=4).
+// Default 28 is the original Pico pin; on the RP2350-GEEK pick a pin that is
+// actually broken out on the external connector.
+#ifndef PIN_SWIO
+#define PIN_SWIO 28
+#endif
+// Optional helper: a second GPIO wired in parallel with SWIO acting as a purely
+// passive extra pull-up (input + pull-up => ~50k in parallel with SWIO's own
+// ~50k => ~25k net). On the RP2350-GEEK, GP29 sits next to GP28 on the same
+// header — one extra jumper, no resistor needed.
+#define PIN_SWIO_PULLUP 29
 const int PIN_UART_TX = 0;
 const int PIN_UART_RX = 1;
 const int ch32v003_flash_size = 16*1024;
@@ -31,6 +46,18 @@ int main() {
   printf_g("\n\n\n");
   printf_g("//==============================================================================\n");
   printf_g("// PicoRVD 0.0.2\n\n");
+
+  // Passive pull-up helper on PIN_SWIO_PULLUP (wire it to SWIO in parallel).
+  gpio_init(PIN_SWIO_PULLUP);
+  gpio_set_dir(PIN_SWIO_PULLUP, GPIO_IN);
+  gpio_pull_up(PIN_SWIO_PULLUP);
+
+  // Passive UART sniffer on GP4/GP5 — watch the target's serial output.
+  uart_mon_init(UARTMON_BAUD);
+
+  // Status LCD (ST7789 on SPI1). Brings up the panel + splash before we start
+  // poking the target, so the screen is alive even if no chip is attached.
+  g_display.init();
 
   printf_g("// Starting PicoSWIO\n");
   PicoSWIO* swio = new PicoSWIO();
@@ -75,6 +102,38 @@ int main() {
       tud_init_done = true;
     }
     tud_task();
+
+    // Remote reflash: a 1200-baud "touch" from the host reboots us into the ROM
+    // USB bootloader (BOOTSEL), so PicoRVD can be updated without the physical
+    // BOOT button. Polled here rather than via tud_cdc_line_coding_cb, whose
+    // weak-symbol override is unreliable in C++ (the attribute propagates and
+    // the linker may keep TinyUSB's empty stub). Default rate is 115200, so
+    // only a deliberate 1200-baud open triggers this.
+    {
+      cdc_line_coding_t lc;
+      tud_cdc_n_get_line_coding(0, &lc);
+      if (lc.bit_rate == 1200) reset_usb_boot(0, 0);
+    }
+
+    // Drain any serial bytes the target sent on UART1 (GP5).
+    uart_mon_poll();
+
+    // Periodically confirm the target is alive with a NON-intrusive debug-module
+    // status read (DMSTATUS lives in the debugger, not the core — this does not
+    // halt a free-running chip). Lets the LCD show "CH32V003" even when idle.
+    // A missing chip reads back as all-0 (line low) or all-1 (pull-up).
+    {
+      static uint32_t last_probe_ms = 0;
+      uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+      if (now_ms - last_probe_ms > 400) {
+        last_probe_ms = now_ms;
+        uint32_t ds = swio->get(DM_DMSTATUS);
+        status_target_seen(ds != 0x00000000 && ds != 0xFFFFFFFF);
+      }
+    }
+
+    // Refresh the status LCD (self-throttled to ~8 Hz).
+    g_display.poll();
 
     //----------------------------------------
     // Update GDB stub

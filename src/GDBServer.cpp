@@ -4,8 +4,11 @@
 #include "SoftBreak.h"
 #include "RVDebug.h"
 #include "WCHFlash.h"
+#include "UartMon.h"
+#include "Display.h"
 
 #include <ctype.h>
+#include <stdio.h>
 #include "hardware/timer.h"
 
 //#define DEBUG_REMOTE
@@ -365,6 +368,16 @@ void GDBServer::handle_q() {
     // ‘E NN’ A badly formed request or an error was encountered.
     send.set_packet("1");
   }
+  else if (recv.match_prefix("qCRC")) {
+    status_set_op("VERIFY");   // LCD
+    // qCRC:<addr>,<len> — remote checksum used by gdb's compare-sections.
+    // NOTE: this MUST be matched before the bare "qC" thread-id query below,
+    // which would otherwise prefix-match qCRC and answer "QC1" — gdb then
+    // parses that as a garbage checksum and reports every section as
+    // MIS-MATCHED. We don't implement CRC; an empty reply makes gdb fall back
+    // to reading the memory back and comparing host-side.
+    send.set_packet("");
+  }
   else if (recv.match_prefix("qC")) {
     // -> qC
     // Return current thread ID
@@ -406,12 +419,35 @@ void GDBServer::handle_q() {
     // FIXME handle other xfer packets
   }
   else if (recv.match_prefix("qRcmd,")) {
-    // Monitor command
+    // Monitor command (the arg is hex-encoded ascii).
 
-    // reset in hex
+    // "reset"
     if (recv.match_prefix_hex("reset")) {
       soft->reset();
       send.set_packet("OK");
+    }
+    // "uarttx" — transmit a known test string on GP4 (target should echo/react)
+    else if (recv.match_prefix_hex("uarttx")) {
+      uart_mon_send("PicoRVD->target UART test\r\n");
+      send.set_packet("OK");
+    }
+    // "uart" — dump bytes sniffed on GP5 (target's serial out) to the gdb console.
+    // The qRcmd reply is hex-encoded ascii, which gdb prints for the user.
+    else if (recv.match_prefix_hex("uart")) {
+      uint8_t buf[512];
+      int n = uart_mon_dump(buf, sizeof(buf));
+      send.start_packet();
+      if (n == 0) {
+        const char* m = "[no UART bytes on GP5 - target silent or TX/RX swapped]\n";
+        for (const char* p = m; *p; p++) send.put_hex_u8((uint8_t)*p);
+      } else {
+        char hdr[48];
+        int hl = snprintf(hdr, sizeof(hdr), "[%lu bytes on GP5]\n", (unsigned long)uart_mon_total());
+        for (int i = 0; i < hl; i++) send.put_hex_u8((uint8_t)hdr[i]);
+        for (int i = 0; i < n; i++) send.put_hex_u8(buf[i]);
+        send.put_hex_u8('\n');
+      }
+      send.end_packet();
     }
   }
 
@@ -461,11 +497,14 @@ void GDBServer::handle_v() {
       recv.take(":");
       while ((recv.cursor2 - recv.buf) < recv.size) {
         put_flash_cache(addr++, recv.take_char());
+        g_status.flash_written++;    // LCD progress bar
       }
+      status_set_op("WRITE");
       send.set_packet("OK");
     }
     else if (recv.match_prefix("Done")) {
       flush_flash_cache();
+      status_set_op("WRITE DONE");
       send.set_packet("OK");
     }
     else if (recv.match_prefix("Erase")) {
@@ -478,6 +517,10 @@ void GDBServer::handle_v() {
         send.set_packet("E00");
       }
       else {
+        // First erase of a load: reset the progress bar to the total size.
+        g_status.flash_written = 0;
+        g_status.flash_total = size;
+        status_set_op("ERASE");
         flash_erase(addr, size);
         send.set_packet("OK");
       }
@@ -709,12 +752,16 @@ void GDBServer::update(bool connected, bool byte_ie, char byte_in, bool& byte_oe
 
   if (state == DISCONNECTED && connected) {
     LOG("GDB connected\n");
+    g_status.gdb_connected = true;          // LCD
+    status_set_op("connected");
     soft->halt();
     state = IDLE;
     next_state = IDLE;
   }
   else if (state != DISCONNECTED && !connected) {
     LOG("GDB disconnected\n");
+    g_status.gdb_connected = false;         // LCD
+    status_set_op("idle");
     soft->clear_all_breakpoints();
     soft->resume();
     state = DISCONNECTED;

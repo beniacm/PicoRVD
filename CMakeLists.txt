@@ -21,6 +21,8 @@ add_executable(
   src/Packet.cpp
   src/Console.cpp
   src/GDBServer.cpp
+  src/UartMon.cpp
+  src/Display.cpp
   src/utils.cpp
   src/usb_config.cpp
   test/picorvd_tests.cpp
@@ -31,6 +33,12 @@ pico_generate_pio_header(picorvd ${CMAKE_CURRENT_SOURCE_DIR}/src/singlewire.pio)
 
 #target_compile_definitions(picorvd PRIVATE PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS=100) # wait for USB connect
 target_compile_definitions(picorvd PRIVATE PARAM_ASSERTIONS_ENABLE_ALL=1)
+
+# SWIO pin, overridable from the build script with -DPIN_SWIO=n. Without this the
+# compiler never saw the flag and main.cpp's #ifndef default (28) always won.
+if(DEFINED PIN_SWIO)
+  target_compile_definitions(picorvd PRIVATE PIN_SWIO=${PIN_SWIO})
+endif()
 
 if(INCLUDE_BLINKY_BINARY)
     add_definitions(-DINCLUDE_BLINKY_BINARY)
@@ -50,5 +58,7 @@ target_link_libraries(picorvd
   pico_stdlib
   pico_bootsel_via_double_reset
   hardware_pio
+  hardware_uart
+  hardware_spi
   tinyusb_device
 )

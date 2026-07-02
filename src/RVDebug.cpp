@@ -3,6 +3,25 @@
 
 #include "debug_defines.h"
 #include "utils.h"
+#include "pico/time.h"   // time_us_32()
+
+//------------------------------------------------------------------------------
+// Bounded spin-wait on a target debug-status condition. Without this, a missing
+// or unresponsive CH32V003 makes get_dmstatus() return garbage and these loops
+// spin forever — which hangs PicoRVD's main loop (killing USB + the 1200-baud
+// remote-reflash path). 200 ms is orders of magnitude longer than any real
+// debug-module op, so a connected target is unaffected.
+#define RVD_WAIT_US 200000
+#define RVD_SPIN_UNTIL(cond)                                        \
+  do {                                                              \
+    uint32_t _rvd_t0 = time_us_32();                                \
+    while (!(cond)) {                                               \
+      if (time_us_32() - _rvd_t0 > RVD_WAIT_US) {                   \
+        LOG("RVDebug: target wait timed out (no/unresponsive chip)\n"); \
+        break;                                                      \
+      }                                                             \
+    }                                                               \
+  } while (0)
 
 //------------------------------------------------------------------------------
 
@@ -33,9 +52,7 @@ bool RVDebug::halt() {
   LOG("RVDebug::halt()\n");
 
   set_dmcontrol(0x80000001);
-  while(!get_dmstatus().ALLHALTED) {
-    LOG("ALLHALTED not set yet\n");
-  }
+  RVD_SPIN_UNTIL(get_dmstatus().ALLHALTED);
   set_dmcontrol(0x00000001);
 
   LOG("RVDebug::halt() done\n");
@@ -97,28 +114,20 @@ bool RVDebug::reset() {
 
   // Halt and leave halt request set
   set_dmcontrol(0x80000001);
-  while (!get_dmstatus().ALLHALTED) {
-    LOG("ALLHALTED not set yet 1\n");
-  }
+  RVD_SPIN_UNTIL(get_dmstatus().ALLHALTED);
 
   // Set reset request
   set_dmcontrol(0x80000003);
-  while (!get_dmstatus().ALLHAVERESET) {
-    LOG("ALLHAVERESET not set yet\n");
-  }
+  RVD_SPIN_UNTIL(get_dmstatus().ALLHAVERESET);
 
   // Clear reset request and hold halt request
   set_dmcontrol(0x80000001);
   // this busywait seems to be required or we hang
-  while (!get_dmstatus().ALLHALTED) {
-    LOG("ALLHALTED not set yet 2\n");
-  }
+  RVD_SPIN_UNTIL(get_dmstatus().ALLHALTED);
 
   // Clear HAVERESET
   set_dmcontrol(0x90000001);
-  while (get_dmstatus().ALLHAVERESET) {
-    LOG("ALLHAVERESET not cleared yet\n");
-  }
+  RVD_SPIN_UNTIL(!get_dmstatus().ALLHAVERESET);
 
   // Clear halt request
   set_dmcontrol(0x00000001);
@@ -198,9 +207,7 @@ void RVDebug::run_prog(bool wait_until_not_busy) {
   set_command(cmd);
 
   if (wait_until_not_busy) {
-    while (get_abstractcs().BUSY) {
-      //LOG("get_abstractcs().BUSY not cleared yet\n");
-    }
+    RVD_SPIN_UNTIL(!get_abstractcs().BUSY);
   }
   else {
     // It takes 40 usec to do _anything_ over the debug interface, so if the

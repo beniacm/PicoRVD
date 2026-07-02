@@ -3,56 +3,46 @@
 
 // Debug interface runs off HSI/3, or 24 Mhz/3 = 8 Mhz
 // Default mode is 'normal'
-
-// Reset interface via 256T = 125 ns * 256 = 32 us
-
-// 
-
-// Fast mode:
-// 1    = low 1T to  2T, high 1T to  8T
-// 0    = low 4T to 32T, high 1T to  8T
-// Stop = high 10T
-
-// Normal mode:
+//
+// Normal mode bit timings (T = 125 ns):
 // 1    = low 1T to  4T, high 1T to 16T
 // 0    = low 6T to 64T, high 1T to 16T
 // Stop = high 18T
-
-// If T = 125 ns
-
-// Fast mode:
-// 1    = low 125ns to  250ns, high 125ns to 1000ns
-// 0    = low 500ns to 4000ns, high 125ns to 1000ns
-// Stop = high 1250 ns
-
-// Normal mode:
-// 1    = low 125ns to  500ns, high 125ns to 2000ns
-// 0    = low 750ns to 8000ns, high 125ns to 2000ns
-// Stop = high 2250 ns
-
-// So we must be in normal mode as if the stop bit is less than 2250 ns it doesn't work
-
-// Total stop bit time is 2500 ns, that includes the 300 ns at start: to ensure the bus
-// is pulled up
-
-// TODO - Block mode, use y as block counter
+// (host bits arrive here pre-inverted by PicoSWIO::put/get)
+//
+// OPEN-DRAIN + ACTIVE PRE-CHARGE (local patch for resistor-less operation):
+// This keeps the original, proven open-drain framework — side-set controls the
+// pin DIRECTION with the output value normally latched low — but adds a brief
+// actively-driven HIGH ("pre-charge") at each bit boundary using `set pins`.
+//
+// Why: without an external ~1k pull-up, a released line only rises through the
+// weak internal pull-ups (~25-50k). With jumper-wire capacitance that rise takes
+// ~0.5-2 us, far slower than the 300 ns high windows — so host bits got mangled
+// and read sampling saw garbage. The 96 ns driven pre-charge snaps the line to
+// 3.3 V instantly, then the pin is RELEASED again, so:
+//  - a transmitting target can still yank the line low (no contention at the
+//    ~480 ns read sample point),
+//  - the internal pull-up only has to HOLD the level, not create the edge.
 
 .wrap_target
 
 start:
 
-  pull                 side 0 [2] // Pull the address from the fifo and let the bus pull high for 300 ns
-  out y, 24            side 1 [1] // Move high 24 bits of the address to y and send the start bit
-  nop                  side 0 [2] // End the start bit and pull up for 300 ns
+  pull                 side 0 [2] // Idle released; pull the address from the fifo
+  out y, 24            side 1 [1] // Move high 24 addr bits to y; start bit (driven low 192 ns)
+  set pins, 1          side 1 [0] // Pre-charge: drive HIGH 96 ns
+  set pins, 0          side 0 [1] // Release + restore low latch; line held high by pull-up
 
   //----------
 
 addr_loop:
-  out x, 1             side 1 [0] // Short pulses are 200 ns
+  out x, 1             side 1 [0] // Bit low pulse: short (192 ns) = 1
   jmp !x, addr_zero    side 1 [0]
-  nop                  side 1 [5] // Long pulses are 800 ns
+  nop                  side 1 [5] // long (768 ns) = 0
 addr_zero:
-  jmp !osre addr_loop  side 0 [2] // End the bit and pull up for 300 ns
+  set pins, 1          side 1 [0] // Pre-charge: drive HIGH 96 ns
+  set pins, 0          side 0 [0] // Release + restore low latch
+  jmp !osre addr_loop  side 0 [0] // Released; inter-bit high totals ~288 ns
 
   //----------
   // Branch to either read or write based on the low bit of the address.
@@ -65,11 +55,21 @@ addr_zero:
 op_read:
   set x 31             side 0 [0]
 
-read_loop:                        // Loop time 1100 ns
-  nop                  side 1 [1] // 000 ns - Start pulse. Target will drive pin low starting immediately and continue for ~800 ns to signal 0.
-  nop                  side 0 [2] // 200 ns - Release start pulse, wait for pin to rise if target isn't driving it
-  in pins, 1           side 0 [2] // 500 ns - Read pin and then wait for target to release it.
-  jmp x-- read_loop    side 0 [2] // 800 ns - Pin should be going high by now. 
+  // READ BITS: the host must NEVER drive high while the target may be
+  // transmitting — the CH32 goes silent if it sees contention during its own
+  // drive (observed: any read variant that drove high mid-bit returned all-1s).
+  // So read bits are pure open-drain with a LATE sample: a "1" ramps up from
+  // host release (~290 ns), a "0" is held low by the target until ~750 ns and
+  // ramps after — sampling at ~1050 ns splits the two ramps. The only driven
+  // high is a 96 ns pre-charge at the very END of the bit (t18, long after the
+  // target released) so the next start pulse has a clean falling edge.
+read_loop:                        // Loop time ~2 us
+  nop                  side 1 [1] // t0  (0000 ns) Start pulse, driven low 192 ns
+  nop                  side 0 [5] // SWEEP_A: released wait; sample lands at tick (2 + A + 1)
+  in pins, 1           side 0 [9] // SWEEP_B: sample, then stay released (A+B = 14 keeps period fixed)
+  set pins, 1          side 1 [0] // t18 (1728 ns) Pre-charge high 96 ns (target long done)
+  set pins, 0          side 0 [0] // t19 (1824 ns) Release + restore low latch
+  jmp x-- read_loop    side 0 [0] // t20 (1920 ns) Next start pulse at ~2020 ns
 
   nop                  side 0 [6]
   jmp start            side 0 [10]
@@ -84,7 +84,9 @@ write_loop:
   jmp !x, data_zero    side 1 [0]
   nop                  side 1 [5]
 data_zero:
-  jmp !osre write_loop side 0 [2] // End the bit and pull up for 300 ns
+  set pins, 1          side 1 [0] // Pre-charge: drive HIGH 96 ns
+  set pins, 0          side 0 [0] // Release + restore low latch
+  jmp !osre write_loop side 0 [0]
 
   nop                  side 0 [6]
   jmp start            side 0 [10]

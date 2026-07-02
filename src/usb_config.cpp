@@ -1,6 +1,9 @@
 #include "tusb.h"
 
 //------------------------------------------------------------------------------
+// NOTE: remote reflash (1200-baud touch -> reset_usb_boot) is handled by polling
+// tud_cdc_get_line_coding() in main.cpp, not via the weak tud_cdc_line_coding_cb
+// callback here — the C++ weak-symbol override is unreliable (see main.cpp).
 
 tusb_desc_device_t const desc_device = {
     .bLength            = sizeof(tusb_desc_device_t),

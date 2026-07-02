@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "utils.h"
+#include "Display.h"   // g_status / status_* for the LCD
 
 static const int breakpoint_max = 32;
 static const int page_size = 64;
@@ -125,6 +126,15 @@ void SoftBreak::halt() {
 
   rvd->halt();
   unpatch_flash();
+
+  // Update the LCD status: record the PC and infer whether a chip is really
+  // there (a sane PC lands in flash <16K or the 2K SRAM window; a dead/absent
+  // target reads back as 0x00000000 or 0xFFFFFFFF).
+  uint32_t pc = rvd->get_dpc();
+  g_status.pc = pc;
+  g_status.halted = true;
+  bool sane = (pc < 0x4000) || (pc >= 0x20000000 && pc < 0x20001000);
+  status_target_seen(sane);
 }
 
 //------------------------------------------------------------------------------
@@ -158,6 +168,7 @@ bool SoftBreak::resume() {
   if (!on_breakpoint) {
     patch_flash();
     halted = false;
+    g_status.halted = false;   // LCD: core is running again
     rvd->resume();
     return true;
   }
