@@ -231,6 +231,11 @@ void GDBServer::handle_m() {
     return;
   }
 
+  // The reply is two hex digits per byte and has to fit in the send packet.
+  // Answering with fewer bytes than asked for is allowed: gdb asks again for
+  // the rest.
+  if (len < 0 || len > Packet::max_size / 2) len = Packet::max_size / 2;
+
   send.start_packet();
   uint32_t buf[256];
 
@@ -397,7 +402,12 @@ void GDBServer::handle_q() {
   else if (recv.match_prefix("qSupported")) {
     // FIXME we're ignoring the contents of qSupported
     recv.cursor2 = recv.buf + recv.size;
-    send.set_packet("PacketSize=32768;qXfer:memory-map:read+");
+    // PacketSize is HEX and must not be larger than what Packet::buf holds,
+    // for requests and for replies ("32768" was read by gdb as 0x32768, 12
+    // times the buffer, so a whole-flash read or a 16 KB load overran it).
+    // 0x1000 = 4096 chars: 2 KB of memory per 'm' reply, 4 KB per vFlashWrite.
+    static_assert(0x1000 <= Packet::max_size, "PacketSize must fit in Packet::buf");
+    send.set_packet("PacketSize=1000;qXfer:memory-map:read+");
   }
   else if (recv.match_prefix("qXfer:")) {
     if (recv.match_prefix("memory-map:read::")) {
@@ -656,7 +666,7 @@ void GDBServer::put_flash_cache(int addr, uint8_t data) {
   }
   this->page_base = page_base;
 
-  if (this->page_bitmap & (1 << page_offset)) {
+  if (this->page_bitmap & (1ull << page_offset)) {
     LOG_R("\nByte in flash page written multiple times\n");
   }
   else {
@@ -718,6 +728,10 @@ void GDBServer::handle_packet() {
     if (recv.error) {
       LOG_R("\nParse failure for packet!\n");
       send.set_packet("E00");
+    }
+    else if (send.error) {
+      LOG_R("\nReply does not fit in a packet!\n");
+      send.set_packet("E01");
     }
     else if ((recv.cursor2 - recv.buf) != recv.size) {
       LOG_R("\nLeftover text in packet - \"%s\"\n", recv.cursor2);
@@ -874,7 +888,15 @@ void GDBServer::update(bool connected, bool byte_ie, char byte_in, bool& byte_oe
 #ifdef DEBUG_REMOTE
           printf(">> %s\n", recv.buf);
 #endif
-          handle_packet();
+          if (recv.error) {
+            // Longer than Packet::buf (gdb ignored PacketSize): the tail was
+            // dropped, so do not act on it.
+            LOG_R("\nPacket too long, ignored\n");
+            send.set_packet("E01");
+          }
+          else {
+            handle_packet();
+          }
 
           // If handle_packet() changed next_state, don't change it again.
           if (next_state == RECV_SUFFIX2) {

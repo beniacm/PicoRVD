@@ -218,12 +218,15 @@ struct Packet {
 
   //----------------------------------------
 
-  bool take_blob(void* blob, int size) {
+  bool take_blob(void* blob, int blob_size) {
     auto old_cursor = cursor2;
     uint8_t* dst = (uint8_t*)blob;
 
-    for (int i = 0; i < size; i++) {
+    for (int i = 0; i < blob_size; i++) {
       int lo = 0, hi = 0;
+      // Two hex digits must still be left in the packet. (This used to compare
+      // against the blob size, which shadowed the packet size, so every 'M'
+      // write whose data did not start within the first few chars failed.)
       if (((cursor2 - buf) <= size - 2) &&
           from_hex(cursor2[0], hi) &&
           from_hex(cursor2[1], lo)) {
@@ -300,7 +303,14 @@ struct Packet {
     clear();
   }
 
+  // Appends one char. A packet that would not fit is cut short and marked
+  // with 'error' instead of running past the end of buf; one char stays free
+  // so that buf is always a 0-terminated string.
   void put(char c) {
+    if (size >= max_size) {
+      error = true;
+      return;
+    }
     *cursor2++ = c;
     size++;
   }
@@ -346,8 +356,11 @@ struct Packet {
 
   //----------------------------------------
 
+  static const int buf_size = 16384;
+  static const int max_size = buf_size - 1;  // longest packet body that fits
+
   int    sentinel1 = 0xDEADBEEF;
-  char   buf[16384];
+  char   buf[buf_size];
   int    sentinel2 = 0xF00DCAFE;
   int    size = 0;
   bool   error = false;
