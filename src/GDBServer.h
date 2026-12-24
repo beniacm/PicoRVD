@@ -48,6 +48,7 @@ public:
   void handle_R();
   void handle_s();
   void handle_v();
+  void handle_vfile();
   void handle_z0();
   void handle_Z0();
   void handle_z1();

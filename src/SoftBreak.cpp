@@ -121,7 +121,12 @@ void SoftBreak::dump() {
 //------------------------------------------------------------------------------
 
 void SoftBreak::halt() {
-  if (halted) return;
+  // `halted` is what this class last did, not what the chip does: the SD
+  // flasher halts, resets and resumes the chip through RVDebug directly, and
+  // a host that opens and closes the port once leaves the flag behind too.
+  // So trust the flag only if the chip agrees; else gdb would attach to a
+  // running chip and read garbage (seen on the real board).
+  if (halted && rvd->get_dmstatus().ALLHALTED) return;
   halted = true;
 
   rvd->halt();

@@ -6,6 +6,7 @@
 #include "WCHFlash.h"
 #include "UartMon.h"
 #include "Display.h"
+#include "HostIo.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -431,8 +432,35 @@ void GDBServer::handle_q() {
   else if (recv.match_prefix("qRcmd,")) {
     // Monitor command (the arg is hex-encoded ascii).
 
+    // "sd", "sd id", "sd ls [dir]" - the SD card (see SdFlasher.h). The whole
+    // command is decoded first so that "sd" does not swallow longer words.
+    char mon[HOSTIO_PATH_MAX + 16];
+    int mon_len = hex_decode(recv.cursor2, recv.size - (recv.cursor2 - recv.buf), mon, sizeof(mon));
+    if (mon_len >= 2 && mon[0] == 's' && mon[1] == 'd' && (mon[2] == 0 || mon[2] == ' ')) {
+      recv.cursor2 = recv.buf + recv.size;
+      static char text[1984];     // twice that in hex still fits PacketSize
+      int n = 0;
+      const char* arg = mon + 2;
+      while (*arg == ' ') arg++;
+      if (!g_sd_service) {
+        n = snprintf(text, sizeof(text), "no SD card support\n");
+      } else if (*arg == 0) {
+        n = g_sd_service->monitor_status(text, sizeof(text));
+      } else if (strcmp(arg, "id") == 0) {
+        n = g_sd_service->monitor_id(text, sizeof(text));
+      } else if (strncmp(arg, "ls", 2) == 0 && (arg[2] == 0 || arg[2] == ' ')) {
+        arg += 2;
+        while (*arg == ' ') arg++;
+        n = g_sd_service->monitor_ls(arg, text, sizeof(text));
+      } else {
+        n = snprintf(text, sizeof(text), "usage: monitor sd | sd id | sd ls [dir]\n");
+      }
+      send.start_packet();
+      for (int i = 0; i < n; i++) send.put_hex_u8((uint8_t)text[i]);
+      send.end_packet();
+    }
     // "reset"
-    if (recv.match_prefix_hex("reset")) {
+    else if (recv.match_prefix_hex("reset")) {
       soft->reset();
       send.set_packet("OK");
     }
@@ -500,7 +528,10 @@ void GDBServer::handle_v() {
   }
   else
 #endif
-  if (recv.match_prefix("vFlash")) {
+  if (recv.match_prefix("vFile:")) {
+    handle_vfile();
+  }
+  else if (recv.match_prefix("vFlash")) {
     if (recv.match_prefix("Write")) {
       recv.take(':');
       int addr = recv.take_hex();
@@ -552,6 +583,59 @@ void GDBServer::handle_v() {
   }
 
   next_state = SEND_PREFIX;
+}
+
+//------------------------------------------------------------------------------
+// Host I/O: gdb's `remote put`, `remote get` and `remote delete` on the SD
+// card (see HostIo.h). The packet reader has already removed the escapes, so
+// what follows "vFile:" is plain bytes; the reply is "F<result>", for an error
+// "F-1,<errno>", for a read "F<count>;<data>". All numbers are hex. Binary
+// data in the reply is escaped when the packet is sent (SEND_PACKET).
+
+void GDBServer::handle_vfile() {
+  VFileRequest rq;
+  vfile_parse(recv.cursor2, recv.size - (recv.cursor2 - recv.buf), rq);
+  recv.cursor2 = recv.buf + recv.size;
+
+  if (rq.op == VFileRequest::UNSUPPORTED) {
+    send.set_packet("");            // gdb then knows not to use this operation
+    return;
+  }
+
+  char head[24];
+  int result = -FILEIO_EINVAL;
+  int data_len = 0;
+  // The most that pread hands back at once. The reply must not be longer on
+  // the wire than the PacketSize we advertise, escapes included.
+  static uint8_t data[3840];
+  const int wire_budget = 0x1000 - 32;
+
+  if (rq.op == VFileRequest::BAD)            result = -FILEIO_EINVAL;
+  else if (rq.op == VFileRequest::SETFS)     result = 0;
+  else if (!g_sd_service)                    result = -FILEIO_ENODEV;
+  else if (rq.op == VFileRequest::OPEN)      result = g_sd_service->hostio_open(rq.path, rq.flags);
+  else if (rq.op == VFileRequest::CLOSE)     result = g_sd_service->hostio_close(rq.fd);
+  else if (rq.op == VFileRequest::UNLINK)    result = g_sd_service->hostio_unlink(rq.path);
+  else if (rq.op == VFileRequest::PWRITE)    result = g_sd_service->hostio_pwrite(rq.fd, rq.offset, rq.data, (uint32_t)rq.data_len);
+  else if (rq.op == VFileRequest::PREAD) {
+    uint32_t count = rq.count > sizeof(data) ? sizeof(data) : rq.count;
+    result = g_sd_service->hostio_pread(rq.fd, rq.offset, data, count);
+    if (result > 0) {
+      // Fewer bytes than read is fine: gdb asks again from where we stopped.
+      result = (int)gdb_fit_escaped(data, (size_t)result, wire_budget);
+      data_len = result;
+    }
+  }
+
+  send.start_packet();
+  if (result < 0) snprintf(head, sizeof(head), "F-1,%x", -result);
+  else            snprintf(head, sizeof(head), "F%x", result);
+  send.put_str(head);
+  if (rq.op == VFileRequest::PREAD && result >= 0) {
+    send.put(';');
+    for (int i = 0; i < data_len; i++) send.put((char)data[i]);
+  }
+  send.end_packet();
 }
 
 //------------------------------------------------------------------------------
@@ -941,11 +1025,15 @@ void GDBServer::update(bool connected, bool byte_ie, char byte_in, bool& byte_oe
     }
 
     case SEND_PACKET_ESCAPE: {
+      // Second half of an escaped char. (This used to leave the cursor where
+      // it was, so the first '#', '$', '}' or '*' in a reply was sent over and
+      // over; no reply had one before binary file data.)
       char c = *send.cursor2;
       checksum += c ^ 0x20;
       byte_out = c ^ 0x20;
       byte_oe = true;
-      next_state = SEND_PACKET;
+      send.cursor2++;
+      next_state = ((send.cursor2 - send.buf) == send.size) ? SEND_SUFFIX1 : SEND_PACKET;
       break;
     }
 
@@ -978,7 +1066,9 @@ void GDBServer::update(bool connected, bool byte_ie, char byte_in, bool& byte_oe
           LOG_R("========================\n");
           LOG_R("========  NACK  ========\n");
           LOG_R("========================\n");
-          next_state = SEND_PACKET;
+          // Send the whole packet again, from its '$' (this restarted in the
+          // middle, with the cursor already at the end of the packet).
+          next_state = SEND_PREFIX;
         }
         else {
           LOG_R("garbage ack char %d '%c'\n", byte_in, byte_in);

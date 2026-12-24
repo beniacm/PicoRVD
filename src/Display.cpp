@@ -17,6 +17,7 @@
 
 // ---- global status ---------------------------------------------------------
 volatile ChipStatus g_status = {};
+SdUiStatus g_sdui = {};
 
 void status_set_op(const char* label, bool error) {
   strncpy((char*)g_status.op, label, sizeof(g_status.op) - 1);
@@ -54,6 +55,16 @@ void status_target_seen(bool present) { g_status.target_present = present; }
 #define COLS   (LCD_W / CELL)   // 15
 #define ROWS   (LCD_H / CELL)   // 8
 
+// Screen layout (135 pixel rows):
+//   y   0.. 79  five wide rows: title + SD state, chip, core, counters, operation
+//   y  80.. 86  progress bar (flash, backup, button hold)
+//   y  87..134  three narrow rows (8x16 cells, 30 columns): chip ID, selected
+//               image, target UART
+#define BAR_Y        (5 * CELL)
+#define BAR_H        7
+#define NARROW_Y0    (BAR_Y + BAR_H)
+#define NARROW_COLS  (LCD_W / 8)   // 30
+
 static inline void cs(bool lo)  { gpio_put(LCD_CS, !lo); }
 static inline void dc(bool data){ gpio_put(LCD_DC, data); }
 
@@ -86,8 +97,9 @@ static void fill_rect(int x, int y, int w, int h, uint16_t color) {
   cs(false);
 }
 
-// Draw one 8x8 glyph scaled 2x into a 16x16 cell (glyph on background).
-static void draw_char(int col, int row, char ch, uint16_t fg, uint16_t bg) {
+// Draw one 8x8 glyph, always 16 pixels tall, 16 (wide) or 8 (narrow) pixels
+// across, with its top left corner at (x, y).
+static void draw_glyph(int x, int y, char ch, bool wide, uint16_t fg, uint16_t bg) {
   const uint8_t* g;
   static const uint8_t blank[8] = {0};
   if ((uint8_t)ch >= FONT_FIRST_CHAR && (uint8_t)ch <= FONT_LAST_CHAR)
@@ -95,26 +107,33 @@ static void draw_char(int col, int row, char ch, uint16_t fg, uint16_t bg) {
   else
     g = blank;
 
-  uint16_t px[CELL * CELL];
-  for (int gy = 0; gy < 8; gy++) {
-    uint8_t bits = g[gy];
-    for (int gx = 0; gx < 8; gx++) {
+  const int w = wide ? CELL : CELL / 2;
+  // ST7789 wants big-endian pixels.
+  static uint8_t out[CELL * CELL * 2];
+  uint8_t* p = out;
+  for (int py = 0; py < CELL; py++) {
+    uint8_t bits = g[py / 2];
+    for (int px = 0; px < w; px++) {
+      int gx = wide ? px / 2 : px;
       uint16_t c = (bits & (1 << gx)) ? fg : bg;   // bit0 = leftmost (see font8x8.h)
-      int bx = gx * 2, by = gy * 2;
-      px[(by+0)*CELL + bx+0] = c; px[(by+0)*CELL + bx+1] = c;
-      px[(by+1)*CELL + bx+0] = c; px[(by+1)*CELL + bx+1] = c;
+      *p++ = c >> 8;
+      *p++ = c & 0xFF;
     }
   }
-  set_window(col * CELL, row * CELL, CELL, CELL);
-  // ST7789 wants big-endian pixels; swap bytes as we send.
-  static uint8_t out[CELL * CELL * 2];
-  for (int i = 0; i < CELL * CELL; i++) { out[2*i] = px[i] >> 8; out[2*i+1] = px[i] & 0xFF; }
-  wr_data(out, sizeof(out));
+  set_window(x, y, w, CELL);
+  wr_data(out, (size_t)(w * CELL * 2));
+}
+
+// Draw `cells` characters of `s` (padded with spaces) starting at (x, y).
+static void draw_field(int x, int y, int cells, bool wide, const char* s, uint16_t fg, uint16_t bg) {
+  int len = (int)strlen(s);
+  int step = wide ? CELL : CELL / 2;
+  for (int i = 0; i < cells; i++)
+    draw_glyph(x + i * step, y, i < len ? s[i] : ' ', wide, fg, bg);
 }
 
 static void draw_text(int row, const char* s, uint16_t fg, uint16_t bg) {
-  for (int col = 0; col < COLS; col++)
-    draw_char(col, row, col < (int)strlen(s) ? s[col] : ' ', fg, bg);
+  draw_field(0, row * CELL, COLS, true, s, fg, bg);
 }
 
 static const uint8_t st7789_init[] = {
@@ -171,24 +190,54 @@ void Display::init() {
   fill_rect(0, CELL - 3, LCD_W, 2, C_DIM);   // underline under the title
 }
 
-// Redraw a text row only when its content or colour changed.
-static void row_update(Display* self, char shadow[8][24], uint32_t shadow_fg[8],
-                       int row, const char* text, uint16_t fg) {
-  (void)self;
-  if (strncmp(shadow[row], text, 23) == 0 && shadow_fg[row] == fg) return;
-  strncpy(shadow[row], text, 23); shadow[row][23] = 0; shadow_fg[row] = fg;
-  draw_text(row, text, fg, C_BG);
+// The text fields of the screen; each is repainted only when its content or
+// colour changed.
+enum { F_SD, F_CHIP, F_CORE, F_COUNT, F_OP, F_ID, F_SEL, F_UART, F_FIELDS };
+struct Field { int x, y, cells; bool wide; };
+static const Field fields[F_FIELDS] = {
+  { 7 * CELL, 0,              8,           true  },   // F_SD: right of "PicoRVD"
+  { 0,        1 * CELL,       COLS,        true  },   // F_CHIP
+  { 0,        2 * CELL,       COLS,        true  },   // F_CORE
+  { 0,        3 * CELL,       COLS,        true  },   // F_COUNT
+  { 0,        4 * CELL,       COLS,        true  },   // F_OP
+  { 0,        NARROW_Y0,      NARROW_COLS, false },   // F_ID
+  { 0,        NARROW_Y0 + 16, NARROW_COLS, false },   // F_SEL
+  { 0,        NARROW_Y0 + 32, NARROW_COLS, false },   // F_UART
+};
+
+static bool field_update(char shadow[8][32], uint32_t shadow_fg[8],
+                         int f, const char* text, uint16_t fg) {
+  if (strncmp(shadow[f], text, 31) == 0 && shadow_fg[f] == fg) return false;
+  strncpy(shadow[f], text, 31); shadow[f][31] = 0; shadow_fg[f] = fg;
+  draw_field(fields[f].x, fields[f].y, fields[f].cells, fields[f].wide, text, fg, C_BG);
+  return true;
+}
+
+static uint16_t ui_color(uint8_t c) {
+  switch (c) {
+    case UI_TEXT: return C_TITLE;
+    case UI_GOOD: return C_GOOD;
+    case UI_WARN: return C_WARN;
+    case UI_BAD:  return C_BAD;
+    case UI_INFO: return C_INFO;
+    default:      return C_DIM;
+  }
 }
 
 void Display::draw_status() {
-  char line[24];
+  char line[32];
+
+  // Row 0, right half: SD card state, right-aligned next to the title.
+  snprintf(line, sizeof(line), "%8s", g_sdui.sd);
+  if (field_update(shadow, shadow_fg, F_SD, line, ui_color(g_sdui.sd_color)))
+    fill_rect(0, CELL - 3, LCD_W, 2, C_DIM);   // the repaint cut the underline
 
   // Row 1: connection + target state.
   const char* conn = g_status.gdb_connected ? "GDB" : "idle";
   const char* tgt  = g_status.target_present ? "CH32V003" : "no chip";
   snprintf(line, sizeof(line), "%-8s %s", tgt, conn);
-  row_update(this, shadow, shadow_fg, 1, line,
-             g_status.target_present ? C_GOOD : C_BAD);
+  field_update(shadow, shadow_fg, F_CHIP, line,
+               g_status.target_present ? C_GOOD : C_BAD);
 
   // Row 2: core state + PC.
   if (g_status.target_present) {
@@ -197,35 +246,35 @@ void Display::draw_status() {
   } else {
     snprintf(line, sizeof(line), "----");
   }
-  row_update(this, shadow, shadow_fg, 2, line,
-             !g_status.target_present ? C_DIM : (g_status.halted ? C_WARN : C_GOOD));
+  field_update(shadow, shadow_fg, F_CORE, line,
+               !g_status.target_present ? C_DIM : (g_status.halted ? C_WARN : C_GOOD));
 
   // Row 3: SWIO traffic counters.
   snprintf(line, sizeof(line), "rd%-6lu wr%lu",
            (unsigned long)g_status.swio_reads, (unsigned long)g_status.swio_writes);
-  row_update(this, shadow, shadow_fg, 3, line, C_INFO);
+  field_update(shadow, shadow_fg, F_COUNT, line, C_INFO);
 
   // Row 4: last debug operation.
   snprintf(line, sizeof(line), "%s", (const char*)g_status.op);
-  row_update(this, shadow, shadow_fg, 4, line, g_status.op_error ? C_BAD : C_INFO);
+  field_update(shadow, shadow_fg, F_OP, line, g_status.op_error ? C_BAD : C_INFO);
 
-  // Row 5: flash progress bar (drawn directly, not as text).
+  // Progress bar under the operation (drawn directly, not as text).
   uint32_t tot = g_status.flash_total, wr = g_status.flash_written;
-  uint32_t pct = tot ? (wr * 100 / tot) : 0;
+  uint32_t pct = tot ? (wr >= tot ? 100 : wr * 100 / tot) : 0;
   if (pct != last_prog) {
     last_prog = pct;
-    int y = 5 * CELL + 3, h = CELL - 6;
+    int y = BAR_Y + 1, h = BAR_H - 2;
     fill_rect(0, y, LCD_W, h, 0x2104);                 // track
     if (tot) fill_rect(0, y, LCD_W * pct / 100, h, C_BAR); // fill
   }
 
-  // Row 6-7: latest UART line from the target (GP5), wrapped to two rows.
+  // Narrow rows: what the chip holds, the selected SD image, and the latest
+  // UART line from the target (GP5).
+  field_update(shadow, shadow_fg, F_ID,  g_sdui.id_row,  ui_color(g_sdui.id_color));
+  field_update(shadow, shadow_fg, F_SEL, g_sdui.sel_row, ui_color(g_sdui.sel_color));
   char uart[64]; uart_mon_last_line(uart, sizeof(uart));
-  char u0[24] = {0}, u1[24] = {0};
-  strncpy(u0, uart, 15);
-  if (strlen(uart) > 15) strncpy(u1, uart + 15, 15);
-  row_update(this, shadow, shadow_fg, 6, u0, C_DIM);
-  row_update(this, shadow, shadow_fg, 7, u1, C_DIM);
+  uart[NARROW_COLS] = 0;
+  field_update(shadow, shadow_fg, F_UART, uart, C_DIM);
 }
 
 void Display::poll() {

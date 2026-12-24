@@ -23,6 +23,13 @@ add_executable(
   src/GDBServer.cpp
   src/UartMon.cpp
   src/Display.cpp
+  src/SdLogic.cpp
+  src/HostIo.cpp
+  src/SdCard.cpp
+  src/Button.cpp
+  src/SdFlasher.cpp
+  lib/fatfs/ff.c
+  lib/fatfs/ffunicode.c
   src/utils.cpp
   src/usb_config.cpp
   test/picorvd_tests.cpp
@@ -44,8 +51,16 @@ if(INCLUDE_BLINKY_BINARY)
     add_definitions(-DINCLUDE_BLINKY_BINARY)
 endif(INCLUDE_BLINKY_BINARY)
 
+# The SD flasher's own files are built with warnings on.
+set_source_files_properties(
+  src/SdLogic.cpp src/HostIo.cpp src/SdCard.cpp src/Button.cpp src/SdFlasher.cpp
+  PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra"
+)
+
 target_include_directories(picorvd PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
+  # FatFs (ChaN), with this project's ffconf.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/lib/fatfs
   # This directory is required so that TinyUSB can find src/tusb_config.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )

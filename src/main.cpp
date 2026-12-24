@@ -12,6 +12,7 @@
 #include "GDBServer.h"
 #include "UartMon.h"
 #include "Display.h"
+#include "SdFlasher.h"
 #include "debug_defines.h"
 #include "utils.h"
 
@@ -35,6 +36,36 @@ const int ch32v003_flash_size = 16*1024;
 void delay_us(int us) {
   auto now = time_us_32();
   while(time_us_32() < (now + us));
+}
+
+//------------------------------------------------------------------------------
+// Remote reflash: a 1200-baud "touch" from the host reboots us into the ROM
+// USB bootloader (BOOTSEL), so PicoRVD can be updated without the physical
+// BOOT button. Polled rather than done via tud_cdc_line_coding_cb, whose
+// weak-symbol override is unreliable in C++ (the attribute propagates and
+// the linker may keep TinyUSB's empty stub). Default rate is 115200, so
+// only a deliberate 1200-baud open triggers this.
+
+static void check_reboot_touch() {
+  cdc_line_coding_t lc;
+  tud_cdc_n_get_line_coding(0, &lc);
+  if (lc.bit_rate == 1200) reset_usb_boot(0, 0);
+}
+
+// Called often from inside the SD flasher's long operations (reading a chip,
+// writing a backup, flashing), which do not return to the main loop until
+// they are done: keeps USB and with it the reboot touch alive, and the LCD up
+// to date. It does not run the gdb server, so the SWIO bus has one user.
+static void service_long_op() {
+  tud_task();
+  check_reboot_touch();
+  uart_mon_poll();
+  g_display.poll();
+}
+
+// Called while the SD driver waits for the card in the middle of a block.
+static void service_usb_only() {
+  tud_task();
 }
 
 //------------------------------------------------------------------------------
@@ -88,6 +119,11 @@ int main() {
   console->reset();
   //console->dump();
 
+  printf_g("// Starting SdFlasher\n");
+  SdFlasher* sdf = new SdFlasher(rvd, flash, service_long_op, service_usb_only);
+  sdf->init();
+  g_sd_service = sdf;   // `monitor sd ...` and file transfer in the gdb server
+
   printf_g("// Everything up and running!\n");
 
   console->start();
@@ -103,17 +139,8 @@ int main() {
     }
     tud_task();
 
-    // Remote reflash: a 1200-baud "touch" from the host reboots us into the ROM
-    // USB bootloader (BOOTSEL), so PicoRVD can be updated without the physical
-    // BOOT button. Polled here rather than via tud_cdc_line_coding_cb, whose
-    // weak-symbol override is unreliable in C++ (the attribute propagates and
-    // the linker may keep TinyUSB's empty stub). Default rate is 115200, so
-    // only a deliberate 1200-baud open triggers this.
-    {
-      cdc_line_coding_t lc;
-      tud_cdc_n_get_line_coding(0, &lc);
-      if (lc.bit_rate == 1200) reset_usb_boot(0, 0);
-    }
+    // Remote reflash by a 1200-baud "touch" (see check_reboot_touch above).
+    check_reboot_touch();
 
     // Drain any serial bytes the target sent on UART1 (GP5).
     uart_mon_poll();
@@ -127,8 +154,25 @@ int main() {
       uint32_t now_ms = to_ms_since_boot(get_absolute_time());
       if (now_ms - last_probe_ms > 400) {
         last_probe_ms = now_ms;
+        bool gdb = tud_cdc_n_connected(0) || g_status.gdb_connected;
         uint32_t ds = swio->get(DM_DMSTATUS);
-        status_target_seen(ds != 0x00000000 && ds != 0xFFFFFFFF);
+        bool present = (ds != 0x00000000 && ds != 0xFFFFFFFF);
+        // A chip that was plugged in after we started has not been told to
+        // answer on SWIO yet. Only when nothing answers (and gdb is not using
+        // the bus) repeat the start-up sequence and look again, so that chips
+        // can be swapped with the stick plugged in. Never do it to a chip that
+        // answers: on the real board a second start-up sequence made the
+        // flash read that follows fail ("READ ERR lost") and the chip stop
+        // answering. The sequence resets the chip's debug module, so what
+        // RVDebug remembers about it is dropped too.
+        if (!present && !gdb) {
+          swio->reset(PIN_SWIO);
+          rvd->init();
+          ds = swio->get(DM_DMSTATUS);
+          present = (ds != 0x00000000 && ds != 0xFFFFFFFF);
+        }
+        status_target_seen(present);
+        sdf->on_probe(present, gdb);
       }
     }
 
@@ -153,6 +197,13 @@ int main() {
       tud_cdc_n_write(0, &usb_out, 1);
       tud_cdc_n_write_flush(0);
     }
+
+    //----------------------------------------
+    // SD card flasher: card, button, chip identification. Only acts on the
+    // chip while no gdb host has the port open; after the gdb update so that
+    // a disconnect has been handled (chip resumed) before it does anything.
+
+    sdf->poll(connected || g_status.gdb_connected);
 
     //----------------------------------------
     // Update uart console
